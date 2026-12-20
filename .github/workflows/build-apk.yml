@@ -11,6 +11,7 @@ on:
       - "*.gradle.kts"
       - "gradle.properties"
       - "gradlew"
+      - ".env.example"
       - ".github/workflows/build-apk.yml"
 
 permissions:
