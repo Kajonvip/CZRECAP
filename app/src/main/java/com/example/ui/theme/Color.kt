@@ -10,8 +10,8 @@ val SubtleBorder = Color(0xFF282832)
 val SubtleBorderStrong = Color(0xFF383846)
 
 // ConerZone logo palette: electric cyan, vivid blue, and warm yellow.
-val EmberRed = Color(0xFF00CFF5) // Primary cyan
-val EmberDeep = Color(0xFF126BDE) // Secondary blue
+val EmberRed = Color(0xFF007F9B) // Deep cyan for high-contrast actions
+val EmberDeep = Color(0xFF1458B0) // Secondary blue
 val EmberSoft = Color(0x2600CFF5) // Cyan tile tint
 val EmberBorder = Color(0x6600CFF5)
 val BrandAccent = Color(0xFFFFD21F) // Logo yellow accent
