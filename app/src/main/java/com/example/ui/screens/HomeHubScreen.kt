@@ -6,6 +6,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -60,7 +61,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -107,20 +110,14 @@ fun HomeHubScreen(
                     .padding(top = 16.dp, bottom = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(
+                Image(
+                    painter = painterResource(id = com.example.R.drawable.conerzone_logo),
+                    contentDescription = "ConerZone",
+                    contentScale = ContentScale.Fit,
                     modifier = Modifier
-                        .size(40.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Brush.linearGradient(listOf(EmberRed, EmberDeep))),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.MovieCreation,
-                        contentDescription = null,
-                        tint = TextPrimary,
-                        modifier = Modifier.size(22.dp),
-                    )
-                }
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(12.dp)),
+                )
                 Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -282,7 +279,6 @@ fun HomeHubScreen(
                     }
                 }
 
-                // Hero Pill 1: Create Dubbing
                 item {
                     HeroActionBanner(
                         icon = Icons.Rounded.GraphicEq,
@@ -293,7 +289,6 @@ fun HomeHubScreen(
                     )
                 }
 
-                // Hero Pill 2: Bilibili Downloader
                 item {
                     HeroActionBanner(
                         icon = Icons.Rounded.Download,
@@ -304,7 +299,6 @@ fun HomeHubScreen(
                     )
                 }
 
-                // 2x2 Grid Row 1: Episode Maker & Thumbnail Maker
                 item {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -331,7 +325,6 @@ fun HomeHubScreen(
                     }
                 }
 
-                // 2x2 Grid Row 2: Combine Clips & Subtitle Mode
                 item {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -358,7 +351,6 @@ fun HomeHubScreen(
                     }
                 }
 
-                // Footer badge matching screenshot
                 item {
                     Row(
                         modifier = Modifier
@@ -514,7 +506,7 @@ private fun ToolGridCard(
                     .align(Alignment.TopEnd)
                     .padding(top = 6.dp, end = 8.dp),
                 shape = RoundedCornerShape(50),
-                color = EmberRed,
+                color = BrandAccent,
             ) {
                 Text(
                     text = "NEW",
