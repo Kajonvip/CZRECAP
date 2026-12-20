@@ -1,0 +1,2396 @@
+package com.example.ui
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color as AndroidColor
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Shader
+import android.graphics.Typeface
+import android.media.MediaMetadataRetriever
+import android.media.MediaPlayer
+import android.net.Uri
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.local.ApiKeySettings
+import com.example.data.local.DEFAULT_VOXCPM2_SERVER_URL
+import com.example.data.local.ProjectEntity
+import com.example.data.local.ProjectSegmentCount
+import com.example.data.local.RecapDatabase
+import com.example.data.local.SegmentEntity
+import com.example.data.local.SettingsRepository
+import com.example.data.local.StepStatus
+import com.example.data.local.SyncMode
+import com.example.data.local.TargetLanguage
+import com.example.data.local.TranslationMode
+import com.example.data.local.TranslationStyle
+import com.example.data.local.VOICE_ENGINE_VOXCPM2
+import com.example.data.remote.AssemblyAiService
+import com.example.data.remote.BilibiliService
+import com.example.data.remote.BilibiliVideoInfo
+import com.example.data.remote.GeminiModelOption
+import com.example.data.remote.GeminiTranslationService
+import com.example.data.remote.TranslationBatchResult
+import com.example.media.AudioExtractor
+import com.example.media.ExtractedVideoFrame
+import com.example.media.FastVideoTools
+import com.example.media.OnDeviceVideoRenderer
+import com.example.media.RenderProgress
+import com.example.media.SubtitleCue
+import com.example.media.VideoFrameExtractor
+import com.example.media.VideoMetadataHelper
+import com.example.media.VideoProbeResult
+import com.example.tts.NaraModelDownloader
+import com.example.tts.NaraOnnxTtsEngine
+import com.example.tts.VoiceDownloadProgress
+import com.example.tts.VoiceProfile
+import com.example.tts.VoiceSampleRecorder
+import com.example.tts.VoxCpm2Client
+import com.example.tts.VoxCpm2Request
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+
+enum class TranscriptionStage(val label: String) {
+    EXTRACT("Extract"),
+    PLAN("Plan"),
+    TRANSCRIBE("Transcribe"),
+    MERGE("Merge"),
+}
+
+data class ImportUiState(
+    val isProbing: Boolean = false,
+    val probeResult: VideoProbeResult? = null,
+    val projectName: String = "",
+    val betterMode: Boolean = false,
+    val isCopying: Boolean = false,
+    val copyProgress: Int = 0,
+    val errorMessage: String? = null,
+)
+
+data class TranscriptionUiState(
+    val isRunning: Boolean = false,
+    val activeStage: TranscriptionStage = TranscriptionStage.EXTRACT,
+    val statusMessage: String = "",
+    val elapsedSeconds: Int = 0,
+    val errorMessage: String? = null,
+)
+
+data class TranslationUiState(
+    val isRunning: Boolean = false,
+    val progressText: String = "",
+    val availableModels: List<GeminiModelOption> = emptyList(),
+    val isRefreshingModels: Boolean = false,
+    val manualPromptPreview: String = "",
+    val manualStoryNotesJson: String? = null,
+    val errorMessage: String? = null,
+    val infoMessage: String? = null,
+)
+
+data class VoiceOverUiState(
+    val installedVoiceIds: Set<String> = emptySet(),
+    val voiceSizes: Map<String, Long> = emptyMap(),
+    val downloadProgress: VoiceDownloadProgress? = null,
+    val isGenerating: Boolean = false,
+    val generationProgressText: String = "",
+    val currentSegmentIndex: Int = 0,
+    val totalSegments: Int = 0,
+    val playingAudioPath: String? = null,
+    val isRecordingSample: Boolean = false,
+    val recordingSeconds: Int = 0,
+    val isTestingVoxCpm: Boolean = false,
+    val errorMessage: String? = null,
+    val infoMessage: String? = null,
+)
+
+data class RenderUiState(
+    val isRendering: Boolean = false,
+    val progress: RenderProgress = RenderProgress(0, ""),
+    val extractedFrames: List<ExtractedVideoFrame> = emptyList(),
+    val selectedFrameTimestampMs: Long? = null,
+    val isExtractingFrames: Boolean = false,
+    val errorMessage: String? = null,
+    val infoMessage: String? = null,
+)
+
+data class KeyTestState(
+    val assemblyTesting: Boolean = false,
+    val assemblyResult: String? = null,
+    val assemblySuccess: Boolean? = null,
+    val geminiTesting: Boolean = false,
+    val geminiResult: String? = null,
+    val geminiSuccess: Boolean? = null,
+)
+
+data class BilibiliUiState(
+    val lastInputUrl: String = "",
+    val isFetching: Boolean = false,
+    val currentInfo: BilibiliVideoInfo? = null,
+    val history: List<BilibiliVideoInfo> = emptyList(),
+    val selectedQn: Int = 64,
+    val isDownloading: Boolean = false,
+    val downloadProgress: Int = 0,
+    val downloadStatusText: String = "",
+    val errorMessage: String? = null,
+    val infoMessage: String? = null,
+)
+
+data class EpisodeMakerUiState(
+    val probeResult: VideoProbeResult? = null,
+    val isSplitting: Boolean = false,
+    val currentPart: Int = 0,
+    val totalParts: Int = 0,
+    val errorMessage: String? = null,
+    val infoMessage: String? = null,
+)
+
+data class CombineClipsUiState(
+    val clips: List<VideoProbeResult> = emptyList(),
+    val isCombining: Boolean = false,
+    val progress: Int = 0,
+    val errorMessage: String? = null,
+    val infoMessage: String? = null,
+)
+
+data class ThumbnailMakerUiState(
+    val sourceBitmap: Bitmap? = null,
+    val isVideoSource: Boolean = false,
+    val sourceDurationMs: Long = 0L,
+    val currentPositionMs: Long = 0L,
+    val sourceUri: Uri? = null,
+    val isBusy: Boolean = false,
+    val errorMessage: String? = null,
+    val infoMessage: String? = null,
+)
+
+data class SubtitleModeUiState(
+    val videoProbe: VideoProbeResult? = null,
+    val cues: List<SubtitleCue> = emptyList(),
+    val subtitleSourceLabel: String = "",
+    val isBurning: Boolean = false,
+    val progress: Int = 0,
+    val errorMessage: String? = null,
+    val infoMessage: String? = null,
+)
+
+class RecapViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val appContext = application.applicationContext
+    private val dao = RecapDatabase.getInstance(appContext).recapDao()
+    val settingsRepo = SettingsRepository(appContext)
+    private val settingsRepoRef = settingsRepo
+    private val assemblyAiService = AssemblyAiService()
+    private val bilibiliService = BilibiliService()
+    private val geminiService = GeminiTranslationService()
+    private val modelDownloader = NaraModelDownloader(appContext)
+    private val ttsEngine = NaraOnnxTtsEngine(modelDownloader)
+    private val voxCpm2Client = VoxCpm2Client()
+    private val sampleRecorder = VoiceSampleRecorder()
+    private var sampleRecordJob: Job? = null
+    private val videoRenderer = OnDeviceVideoRenderer(appContext)
+
+    val projects: StateFlow<List<ProjectEntity>> = dao.observeAllProjects()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val segmentCounts: StateFlow<Map<Long, Int>> = dao.observeSegmentCounts()
+        .combine(MutableStateFlow(Unit)) { list: List<ProjectSegmentCount>, _ ->
+            list.associate { it.projectId to it.count }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    val settings: StateFlow<ApiKeySettings> = settingsRepo.settingsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ApiKeySettings())
+
+    private val _importState = MutableStateFlow(ImportUiState())
+    val importState: StateFlow<ImportUiState> = _importState.asStateFlow()
+
+    private val _transcriptionStates = MutableStateFlow<Map<Long, TranscriptionUiState>>(emptyMap())
+    val transcriptionStates: StateFlow<Map<Long, TranscriptionUiState>> = _transcriptionStates.asStateFlow()
+
+    private val _sharedGeminiModels = MutableStateFlow(geminiService.defaultModels)
+    val sharedGeminiModels: StateFlow<List<GeminiModelOption>> = _sharedGeminiModels.asStateFlow()
+
+    private val _translationStates = MutableStateFlow<Map<Long, TranslationUiState>>(emptyMap())
+    val translationStates: StateFlow<Map<Long, TranslationUiState>> = _translationStates.asStateFlow()
+
+    private val _voiceOverState = MutableStateFlow(VoiceOverUiState())
+    val voiceOverState: StateFlow<VoiceOverUiState> = _voiceOverState.asStateFlow()
+
+    private val _voiceOverStates = MutableStateFlow<Map<Long, VoiceOverUiState>>(emptyMap())
+    val voiceOverStates: StateFlow<Map<Long, VoiceOverUiState>> = _voiceOverStates.asStateFlow()
+
+    private val _renderStates = MutableStateFlow<Map<Long, RenderUiState>>(emptyMap())
+    val renderStates: StateFlow<Map<Long, RenderUiState>> = _renderStates.asStateFlow()
+
+    private val _keyTestState = MutableStateFlow(KeyTestState())
+    val keyTestState: StateFlow<KeyTestState> = _keyTestState.asStateFlow()
+
+    private val _bilibiliState = MutableStateFlow(BilibiliUiState())
+    val bilibiliState: StateFlow<BilibiliUiState> = _bilibiliState.asStateFlow()
+
+    private val _episodeState = MutableStateFlow(EpisodeMakerUiState())
+    val episodeState: StateFlow<EpisodeMakerUiState> = _episodeState.asStateFlow()
+
+    private val _combineState = MutableStateFlow(CombineClipsUiState())
+    val combineState: StateFlow<CombineClipsUiState> = _combineState.asStateFlow()
+
+    private val _thumbnailState = MutableStateFlow(ThumbnailMakerUiState())
+    val thumbnailState: StateFlow<ThumbnailMakerUiState> = _thumbnailState.asStateFlow()
+
+    private val _subtitleModeState = MutableStateFlow(SubtitleModeUiState())
+    val subtitleModeState: StateFlow<SubtitleModeUiState> = _subtitleModeState.asStateFlow()
+
+    private val transcriptionJobs = mutableMapOf<Long, Job>()
+    private val translationJobs = mutableMapOf<Long, Job>()
+    private val voiceJobs = mutableMapOf<Long, Job>()
+    private val renderJobs = mutableMapOf<Long, Job>()
+    private val activeRenderers = mutableMapOf<Long, OnDeviceVideoRenderer>()
+    private val ttsMutex = Mutex()
+    private var frameExtractJob: Job? = null
+    private var mediaPlayer: MediaPlayer? = null
+
+    private fun updateTranscriptionState(
+        projectId: Long,
+        transform: (TranscriptionUiState) -> TranscriptionUiState,
+    ) {
+        _transcriptionStates.update { map ->
+            val next = transform(map[projectId] ?: TranscriptionUiState())
+            map + (projectId to next)
+        }
+    }
+
+    private fun updateTranslationState(
+        projectId: Long,
+        transform: (TranslationUiState) -> TranslationUiState,
+    ) {
+        _translationStates.update { map ->
+            val current = map[projectId] ?: TranslationUiState(availableModels = _sharedGeminiModels.value)
+            map + (projectId to transform(current))
+        }
+    }
+
+    private fun updateVoiceOverProjectState(
+        projectId: Long,
+        transform: (VoiceOverUiState) -> VoiceOverUiState,
+    ) {
+        _voiceOverStates.update { map ->
+            val next = transform(map[projectId] ?: VoiceOverUiState())
+            map + (projectId to next)
+        }
+    }
+
+    private fun updateRenderState(
+        projectId: Long,
+        transform: (RenderUiState) -> RenderUiState,
+    ) {
+        _renderStates.update { map ->
+            val next = transform(map[projectId] ?: RenderUiState())
+            map + (projectId to next)
+        }
+    }
+
+    init {
+        refreshInstalledVoices()
+    }
+
+    fun observeProject(projectId: Long) = dao.observeProject(projectId)
+    fun observeSegments(projectId: Long) = dao.observeSegments(projectId)
+
+    // ==================== Settings & Keys ====================
+
+    fun saveApiKeys(assemblyKey: String, geminiKey: String) {
+        viewModelScope.launch {
+            settingsRepo.saveApiKeys(assemblyKey, geminiKey)
+        }
+    }
+
+    fun testAssemblyAiKey(key: String) {
+        viewModelScope.launch {
+            _keyTestState.update { it.copy(assemblyTesting = true, assemblyResult = null, assemblySuccess = null) }
+            val res = assemblyAiService.verifyApiKey(key)
+            _keyTestState.update {
+                it.copy(
+                    assemblyTesting = false,
+                    assemblySuccess = res.isSuccess,
+                    assemblyResult = res.getOrElse { err -> err.localizedMessage ?: "Verification failed" }
+                )
+            }
+        }
+    }
+
+    fun testGeminiKey(key: String) {
+        viewModelScope.launch {
+            _keyTestState.update { it.copy(geminiTesting = true, geminiResult = null, geminiSuccess = null) }
+            val res = geminiService.verifyAndFetchModels(key)
+            res.onSuccess { models ->
+                _sharedGeminiModels.value = models
+            }
+            _keyTestState.update {
+                it.copy(
+                    geminiTesting = false,
+                    geminiSuccess = res.isSuccess,
+                    geminiResult = res.fold(
+                        onSuccess = { models -> "Verified (${models.size} models available)" },
+                        onFailure = { err -> err.localizedMessage ?: "Verification failed" }
+                    )
+                )
+            }
+        }
+    }
+
+    // ==================== Step 1: Video Import ====================
+
+    fun resetImportState() {
+        _importState.value = ImportUiState()
+    }
+
+    fun onVideoSelected(uri: Uri) {
+        viewModelScope.launch {
+            _importState.update { it.copy(isProbing = true, errorMessage = null) }
+            try {
+                val probe = VideoMetadataHelper.probeVideo(appContext, uri)
+                _importState.update { current ->
+                    current.copy(
+                        isProbing = false,
+                        probeResult = probe,
+                        projectName = current.projectName.ifBlank { probe.displayName },
+                    )
+                }
+            } catch (e: Exception) {
+                _importState.update {
+                    it.copy(isProbing = false, errorMessage = e.localizedMessage ?: "Failed to read video metadata.")
+                }
+            }
+        }
+    }
+
+    fun updateImportProjectName(name: String) {
+        _importState.update { it.copy(projectName = name) }
+    }
+
+    fun updateImportBetterMode(enabled: Boolean) {
+        _importState.update { it.copy(betterMode = enabled) }
+    }
+
+    fun createProjectFromImport(onCreated: (Long) -> Unit) {
+        val state = _importState.value
+        val probe = state.probeResult ?: return
+        val cleanName = state.projectName.trim().ifBlank { probe.displayName }
+
+        viewModelScope.launch {
+            _importState.update { it.copy(isCopying = true, copyProgress = 0, errorMessage = null) }
+            try {
+                val folderKey = "proj_${System.currentTimeMillis()}"
+                val (videoFile, thumbFile) = VideoMetadataHelper.copyVideoToWorkspace(
+                    context = appContext,
+                    sourceUri = probe.uri,
+                    projectFolderName = folderKey,
+                    totalBytesHint = probe.fileSizeBytes,
+                    thumbnail = probe.previewThumbnail,
+                ) { pct ->
+                    _importState.update { it.copy(copyProgress = pct) }
+                }
+
+                val defaults = settingsRepo.getCurrentSettings()
+                val newProject = ProjectEntity(
+                    name = cleanName,
+                    videoPath = videoFile.absolutePath,
+                    thumbnailPath = thumbFile?.absolutePath.orEmpty(),
+                    durationMs = probe.durationMs,
+                    width = probe.width,
+                    height = probe.height,
+                    fileSizeBytes = videoFile.length(),
+                    hasAudio = probe.hasAudio,
+                    betterMode = state.betterMode,
+                    selectedVoiceId = defaults.preferredVoiceId,
+                    voiceSpeed = defaults.preferredSpeechSpeed,
+                )
+                val id = dao.insertProject(newProject)
+                _importState.update { it.copy(isCopying = false, copyProgress = 100) }
+                onCreated(id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _importState.update {
+                    it.copy(isCopying = false, errorMessage = e.localizedMessage ?: "Failed to copy video.")
+                }
+            }
+        }
+    }
+
+    fun deleteProject(project: ProjectEntity) {
+        val projectId = project.id
+        transcriptionJobs.remove(projectId)?.cancel()
+        translationJobs.remove(projectId)?.cancel()
+        voiceJobs.remove(projectId)?.cancel()
+        activeRenderers.remove(projectId)?.cancelRender()
+        renderJobs.remove(projectId)?.cancel()
+        _transcriptionStates.update { it - projectId }
+        _translationStates.update { it - projectId }
+        _voiceOverStates.update { it - projectId }
+        _renderStates.update { it - projectId }
+
+        viewModelScope.launch {
+            dao.deleteProjectById(projectId)
+            runCatching {
+                File(project.videoPath).parentFile?.deleteRecursively()
+            }
+        }
+    }
+
+    fun renameProject(project: ProjectEntity, newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isBlank()) return
+        viewModelScope.launch {
+            dao.updateProject(project.copy(name = trimmed, updatedAt = System.currentTimeMillis()))
+        }
+    }
+
+    // ==================== Step 2: Transcription ====================
+
+    fun updateSourceLanguage(project: ProjectEntity, langCode: String) {
+        viewModelScope.launch {
+            dao.updateProject(project.copy(sourceLanguage = langCode, updatedAt = System.currentTimeMillis()))
+        }
+    }
+
+    fun startTranscription(projectId: Long) {
+        if (transcriptionJobs[projectId]?.isActive == true) return
+        val job = viewModelScope.launch {
+            val timerJob = launch {
+                var sec = 0
+                while (true) {
+                    updateTranscriptionState(projectId) { it.copy(elapsedSeconds = sec) }
+                    delay(1000L)
+                    sec++
+                }
+            }
+
+            try {
+                val project = dao.getProject(projectId) ?: error("Project not found.")
+                val apiKey = settingsRepo.getCurrentSettings().assemblyAiApiKey
+                if (apiKey.isBlank()) {
+                    error("ASSEMBLYAI_API_KEY is missing. Please add it in Settings.")
+                }
+
+                dao.updateProject(project.copy(step2Status = StepStatus.IN_PROGRESS.name))
+                updateTranscriptionState(projectId) {
+                    TranscriptionUiState(
+                        isRunning = true,
+                        activeStage = TranscriptionStage.EXTRACT,
+                        statusMessage = "Extracting audio track locally...",
+                    )
+                }
+
+                val projectDir = File(project.videoPath).parentFile ?: appContext.filesDir
+                val audioFile = AudioExtractor.extractAudio(
+                    videoFile = File(project.videoPath),
+                    outputDir = projectDir,
+                ) { pct ->
+                    updateTranscriptionState(projectId) {
+                        it.copy(statusMessage = "Extracting audio... $pct%")
+                    }
+                }
+
+                updateTranscriptionState(projectId) {
+                    it.copy(
+                        activeStage = TranscriptionStage.PLAN,
+                        statusMessage = "Uploading audio to AssemblyAI...",
+                    )
+                }
+
+                val uploadUrl = assemblyAiService.uploadAudio(apiKey, audioFile) { pct ->
+                    updateTranscriptionState(projectId) {
+                        it.copy(statusMessage = "Uploading audio... $pct%")
+                    }
+                }
+
+                updateTranscriptionState(projectId) {
+                    it.copy(
+                        activeStage = TranscriptionStage.TRANSCRIBE,
+                        statusMessage = "Transcribing speech with AssemblyAI...",
+                    )
+                }
+
+                val rawSegments = assemblyAiService.transcribeAudio(
+                    apiKey = apiKey,
+                    uploadUrl = uploadUrl,
+                    sourceLanguage = project.sourceLanguage,
+                    betterMode = project.betterMode,
+                ) { statusMsg ->
+                    updateTranscriptionState(projectId) { it.copy(statusMessage = statusMsg) }
+                }
+
+                updateTranscriptionState(projectId) {
+                    it.copy(
+                        activeStage = TranscriptionStage.MERGE,
+                        statusMessage = "Merging ${rawSegments.size} subtitle segments...",
+                    )
+                }
+
+                val entities = rawSegments.mapIndexed { idx, seg ->
+                    SegmentEntity(
+                        projectId = projectId,
+                        orderIndex = idx,
+                        startMs = seg.startMs,
+                        endMs = seg.endMs,
+                        sourceText = seg.text,
+                    )
+                }
+
+                dao.deleteSegmentsForProject(projectId)
+                dao.insertSegments(entities)
+                val latest = dao.getProject(projectId) ?: project
+                dao.updateProject(
+                    latest.copy(
+                        extractedAudioPath = audioFile.absolutePath,
+                        step2Status = StepStatus.COMPLETED.name,
+                        step3Status = if (latest.step3Status == StepStatus.LOCKED.name) StepStatus.READY.name else latest.step3Status,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                )
+
+                updateTranscriptionState(projectId) {
+                    it.copy(
+                        isRunning = false,
+                        statusMessage = "Completed (${entities.size} segments)",
+                        errorMessage = null,
+                    )
+                }
+            } catch (e: CancellationException) {
+                dao.getProject(projectId)?.let { p ->
+                    if (p.step2Status == StepStatus.IN_PROGRESS.name) {
+                        dao.updateProject(p.copy(step2Status = StepStatus.READY.name))
+                    }
+                }
+                updateTranscriptionState(projectId) {
+                    it.copy(isRunning = false, statusMessage = "Cancelled")
+                }
+                throw e
+            } catch (e: Exception) {
+                dao.getProject(projectId)?.let { p ->
+                    dao.updateProject(p.copy(step2Status = StepStatus.ERROR.name))
+                }
+                updateTranscriptionState(projectId) {
+                    it.copy(
+                        isRunning = false,
+                        errorMessage = e.localizedMessage ?: "Transcription failed.",
+                    )
+                }
+            } finally {
+                timerJob.cancel()
+                transcriptionJobs.remove(projectId)
+            }
+        }
+        transcriptionJobs[projectId] = job
+    }
+
+    fun cancelTranscription(projectId: Long) {
+        transcriptionJobs.remove(projectId)?.cancel()
+    }
+
+    fun clearTranscriptionError(projectId: Long) {
+        updateTranscriptionState(projectId) { it.copy(errorMessage = null) }
+    }
+
+    fun updateSegmentSourceText(segment: SegmentEntity, newText: String) {
+        viewModelScope.launch {
+            dao.updateSegment(segment.copy(sourceText = newText))
+        }
+    }
+
+    // ==================== Step 3: Translation ====================
+
+    fun updateTranslationConfig(
+        project: ProjectEntity,
+        targetLanguage: TargetLanguage = TargetLanguage.valueOf(project.targetLanguage),
+        mode: TranslationMode = TranslationMode.valueOf(project.translationMode),
+        modelId: String = project.translationModel,
+        style: TranslationStyle = TranslationStyle.valueOf(project.translationStyle),
+    ) {
+        viewModelScope.launch {
+            dao.updateProject(
+                project.copy(
+                    targetLanguage = targetLanguage.name,
+                    translationMode = mode.name,
+                    translationModel = modelId,
+                    translationStyle = style.name,
+                    updatedAt = System.currentTimeMillis(),
+                )
+            )
+        }
+    }
+
+    fun refreshGeminiModels(projectId: Long) {
+        viewModelScope.launch {
+            val apiKey = settingsRepo.getCurrentSettings().geminiApiKey
+            if (apiKey.isBlank()) {
+                updateTranslationState(projectId) {
+                    it.copy(errorMessage = "Enter your GEMINI_API_KEY in Settings to refresh live models.")
+                }
+                return@launch
+            }
+            updateTranslationState(projectId) { it.copy(isRefreshingModels = true, errorMessage = null) }
+            val result = geminiService.verifyAndFetchModels(apiKey)
+            result.fold(
+                onSuccess = { list ->
+                    _sharedGeminiModels.value = list
+                    updateTranslationState(projectId) {
+                        it.copy(
+                            isRefreshingModels = false,
+                            availableModels = list,
+                            infoMessage = "Refreshed ${list.size} Gemini models",
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    updateTranslationState(projectId) {
+                        it.copy(
+                            isRefreshingModels = false,
+                            errorMessage = err.localizedMessage ?: "Could not fetch Gemini models.",
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun generateManualPrompt(
+        project: ProjectEntity,
+        segments: List<SegmentEntity>,
+        partIndex: Int = 0,
+    ): String {
+        val lang = TargetLanguage.valueOf(project.targetLanguage)
+        val style = TranslationStyle.valueOf(project.translationStyle)
+        val partSize = GeminiTranslationService.partSizeFor(style)
+        val parts = segments.chunked(partSize)
+        val safePartIndex = partIndex.coerceIn(0, (parts.size - 1).coerceAtLeast(0))
+
+        val previousLines = if (safePartIndex > 0) {
+            val prevOffset = (safePartIndex - 1) * partSize
+            parts[safePartIndex - 1]
+                .mapIndexed { localIdx, seg ->
+                    Triple(prevOffset + localIdx, seg.sourceText, seg.translatedText)
+                }
+                .filter { it.third.isNotBlank() }
+                .takeLast(GeminiTranslationService.PREVIOUS_LINES_CONTEXT_COUNT)
+        } else {
+            emptyList()
+        }
+
+        val savedNotes = _translationStates.value[project.id]?.manualStoryNotesJson
+        val prompt = geminiService.buildManualPrompt(
+            segments = segments,
+            targetLanguage = lang,
+            style = style,
+            partIndex = safePartIndex,
+            partSize = partSize,
+            previousTranslatedLines = previousLines,
+            storyNotesJson = savedNotes,
+        )
+        updateTranslationState(project.id) { it.copy(manualPromptPreview = prompt) }
+        return prompt
+    }
+
+    fun applyManualJson(projectId: Long, rawJson: String) {
+        viewModelScope.launch {
+            try {
+                val segments = dao.getSegments(projectId)
+                if (segments.isEmpty()) error("No transcript segments available.")
+                val parsedResult = geminiService.parseTranslationResponse(rawJson, 0, segments.size)
+                val parsed = parsedResult.translations
+                if (parsed.isEmpty()) error("Could not recognize translated items in JSON.")
+
+                val useZeroBased = parsedResult.isZeroBased
+                var updatedCount = 0
+                segments.forEachIndexed { idx, seg ->
+                    val translated = if (useZeroBased) {
+                        parsed[idx]
+                    } else {
+                        parsed[idx + 1] ?: parsed[idx]
+                    }
+                    if (!translated.isNullOrBlank()) {
+                        dao.updateSegment(seg.copy(translatedText = translated))
+                        updatedCount++
+                    }
+                }
+                if (updatedCount == 0) {
+                    error("No matching segment IDs found in JSON (expected 0 to ${segments.lastIndex}).")
+                }
+
+                val updatedSegments = dao.getSegments(projectId)
+                val totalTranslated = updatedSegments.count { it.translatedText.isNotBlank() }
+                val project = dao.getProject(projectId)
+                if (project != null) {
+                    val allDone = totalTranslated >= updatedSegments.size
+                    dao.updateProject(
+                        project.copy(
+                            step3Status = if (allDone) StepStatus.COMPLETED.name else StepStatus.READY.name,
+                            step4Status = if (allDone && project.step4Status == StepStatus.LOCKED.name) StepStatus.READY.name else project.step4Status,
+                            updatedAt = System.currentTimeMillis(),
+                        )
+                    )
+                }
+                updateTranslationState(projectId) {
+                    val nextNotes = parsedResult.notesJson ?: it.manualStoryNotesJson
+                    val notesSuffix = if (parsedResult.notesJson != null) " (story notes saved for next part)" else ""
+                    it.copy(
+                        manualStoryNotesJson = nextNotes,
+                        errorMessage = null,
+                        infoMessage = "Applied $updatedCount lines ($totalTranslated / ${segments.size} total)$notesSuffix.",
+                    )
+                }
+            } catch (e: Exception) {
+                updateTranslationState(projectId) {
+                    it.copy(errorMessage = e.localizedMessage ?: "Invalid JSON format.")
+                }
+            }
+        }
+    }
+
+    fun startAutoTranslation(projectId: Long) {
+        if (translationJobs[projectId]?.isActive == true) return
+        val job = viewModelScope.launch {
+            try {
+                val project = dao.getProject(projectId) ?: error("Project not found.")
+                val segments = dao.getSegments(projectId)
+                if (segments.isEmpty()) error("No transcript segments to translate.")
+
+                val apiKey = settingsRepo.getCurrentSettings().geminiApiKey
+                if (apiKey.isBlank()) {
+                    error("GEMINI_API_KEY is missing. Please add it in Settings.")
+                }
+
+                dao.updateProject(project.copy(step3Status = StepStatus.IN_PROGRESS.name))
+                val targetLang = TargetLanguage.valueOf(project.targetLanguage)
+                val style = TranslationStyle.valueOf(project.translationStyle)
+                val partSize = GeminiTranslationService.partSizeFor(style)
+                val parts = segments.chunked(partSize)
+                val totalParts = parts.size
+                var doneCount = 0
+                var storyNotesJson: String? = null
+                val recentTranslated = ArrayDeque<Triple<Int, String, String>>()
+
+                fun pushContext(id: Int, src: String, translated: String) {
+                    recentTranslated.addLast(Triple(id, src, translated))
+                    while (recentTranslated.size > GeminiTranslationService.PREVIOUS_LINES_CONTEXT_COUNT) {
+                        recentTranslated.removeFirst()
+                    }
+                }
+
+                suspend fun applyResult(
+                    chunk: List<SegmentEntity>,
+                    chunkOffset: Int,
+                    result: TranslationBatchResult,
+                ): Int {
+                    if (!result.notesJson.isNullOrBlank()) {
+                        storyNotesJson = result.notesJson
+                    }
+                    var matched = 0
+                    chunk.forEachIndexed { localIdx, seg ->
+                        val zeroId = chunkOffset + localIdx
+                        val translated = if (result.isZeroBased) {
+                            result.translations[zeroId]
+                        } else {
+                            result.translations[zeroId + 1] ?: result.translations[zeroId]
+                        }
+                        if (!translated.isNullOrBlank()) {
+                            dao.updateSegment(seg.copy(translatedText = translated))
+                            pushContext(zeroId, seg.sourceText, translated)
+                            matched++
+                        }
+                    }
+                    return matched
+                }
+
+                updateTranslationState(projectId) {
+                    it.copy(
+                        isRunning = true,
+                        progressText = "Translating Part 1/$totalParts (0 / ${segments.size})...",
+                        errorMessage = null,
+                        infoMessage = null,
+                    )
+                }
+
+                var partOffset = 0
+                for ((partIdx, part) in parts.withIndex()) {
+                    val partNumber = partIdx + 1
+                    updateTranslationState(projectId) {
+                        it.copy(progressText = "Translating Part $partNumber/$totalParts ($doneCount / ${segments.size})...")
+                    }
+
+                    val failedOrIncomplete = try {
+                        val result = geminiService.translateBatch(
+                            apiKey = apiKey,
+                            segments = part,
+                            startIndexOffset = partOffset,
+                            targetLanguage = targetLang,
+                            style = style,
+                            selectedModelId = project.translationModel,
+                            availableModels = _sharedGeminiModels.value,
+                            partNumber = partNumber,
+                            totalParts = totalParts,
+                            previousTranslatedLines = recentTranslated.toList(),
+                            storyNotesJson = storyNotesJson,
+                        )
+                        val matched = applyResult(part, partOffset, result)
+                        // If a large part returned less than 80% of lines, retry in smaller 60-line sub-chunks
+                        matched == 0 || (part.size > GeminiTranslationService.SUB_BATCH_FALLBACK_SIZE && matched < (part.size * 0.8))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val msg = e.message.orEmpty()
+                        if (msg.contains("API_KEY_INVALID", ignoreCase = true) ||
+                            msg.contains("API key not valid", ignoreCase = true) ||
+                            msg.contains("HTTP 401")
+                        ) {
+                            throw e
+                        }
+                        // Fallback to smaller sub-chunks only if this part is larger than fallback size
+                        if (part.size > GeminiTranslationService.SUB_BATCH_FALLBACK_SIZE) true else throw e
+                    }
+
+                    if (failedOrIncomplete) {
+                        val subSize = GeminiTranslationService.SUB_BATCH_FALLBACK_SIZE
+                        val subBatches = part.chunked(subSize)
+                        var subOffset = partOffset
+                        for ((subIdx, sub) in subBatches.withIndex()) {
+                            updateTranslationState(projectId) {
+                                it.copy(
+                                    progressText = "Retrying Part $partNumber/$totalParts (${subIdx + 1}/${subBatches.size}) · $doneCount / ${segments.size}..."
+                                )
+                            }
+                            val subResult = geminiService.translateBatch(
+                                apiKey = apiKey,
+                                segments = sub,
+                                startIndexOffset = subOffset,
+                                targetLanguage = targetLang,
+                                style = style,
+                                selectedModelId = project.translationModel,
+                                availableModels = _sharedGeminiModels.value,
+                                partNumber = if (partNumber > 1 || subIdx > 0) 2 else 1,
+                                totalParts = maxOf(totalParts, 2),
+                                previousTranslatedLines = recentTranslated.toList(),
+                                storyNotesJson = storyNotesJson,
+                            )
+                            applyResult(sub, subOffset, subResult)
+                            subOffset += sub.size
+                        }
+                    }
+
+                    partOffset += part.size
+                    doneCount += part.size
+                    updateTranslationState(projectId) {
+                        it.copy(
+                            manualStoryNotesJson = storyNotesJson ?: it.manualStoryNotesJson,
+                            progressText = "Translated $doneCount / ${segments.size} segments (Part $partNumber/$totalParts)...",
+                        )
+                    }
+                }
+
+                val latest = dao.getProject(projectId) ?: project
+                dao.updateProject(
+                    latest.copy(
+                        step3Status = StepStatus.COMPLETED.name,
+                        step4Status = if (latest.step4Status == StepStatus.LOCKED.name) StepStatus.READY.name else latest.step4Status,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                )
+
+                updateTranslationState(projectId) {
+                    it.copy(
+                        isRunning = false,
+                        progressText = "Completed (${segments.size} segments)",
+                        infoMessage = "Translation completed with Gemini ($totalParts ${if (totalParts == 1) "part" else "parts"}).",
+                    )
+                }
+            } catch (e: CancellationException) {
+                dao.getProject(projectId)?.let { p ->
+                    if (p.step3Status == StepStatus.IN_PROGRESS.name) {
+                        dao.updateProject(p.copy(step3Status = StepStatus.READY.name))
+                    }
+                }
+                updateTranslationState(projectId) { it.copy(isRunning = false, progressText = "Cancelled") }
+                throw e
+            } catch (e: Exception) {
+                dao.getProject(projectId)?.let { p ->
+                    dao.updateProject(p.copy(step3Status = StepStatus.ERROR.name))
+                }
+                updateTranslationState(projectId) {
+                    it.copy(
+                        isRunning = false,
+                        errorMessage = e.localizedMessage ?: "Translation failed.",
+                    )
+                }
+            } finally {
+                translationJobs.remove(projectId)
+            }
+        }
+        translationJobs[projectId] = job
+    }
+
+    fun updateSegmentTranslatedText(segment: SegmentEntity, newText: String) {
+        viewModelScope.launch {
+            dao.updateSegment(segment.copy(translatedText = newText))
+        }
+    }
+
+    fun clearTranslationMessages(projectId: Long) {
+        updateTranslationState(projectId) { it.copy(errorMessage = null, infoMessage = null) }
+    }
+
+    // ==================== Step 4: Voice Over (Kokoro ONNX Nara Mini v1) ====================
+
+    fun refreshInstalledVoices() {
+        val installed = mutableSetOf<String>()
+        val sizes = mutableMapOf<String, Long>()
+        for (v in VoiceProfile.ALL_VOICES) {
+            if (modelDownloader.isVoiceInstalled(v.id)) {
+                installed.add(v.id)
+            }
+            sizes[v.id] = modelDownloader.getVoiceDiskSizeBytes(v.id)
+        }
+        _voiceOverState.update {
+            it.copy(installedVoiceIds = installed, voiceSizes = sizes)
+        }
+    }
+
+    fun downloadVoicePack(profile: VoiceProfile) {
+        viewModelScope.launch {
+            _voiceOverState.update { it.copy(errorMessage = null, infoMessage = null) }
+            try {
+                modelDownloader.downloadVoice(profile) { progress ->
+                    _voiceOverState.update { it.copy(downloadProgress = progress) }
+                }
+                refreshInstalledVoices()
+                _voiceOverState.update {
+                    it.copy(
+                        downloadProgress = null,
+                        infoMessage = "${profile.displayName} (${profile.id}) ONNX voice pack ready.",
+                    )
+                }
+            } catch (e: CancellationException) {
+                _voiceOverState.update { it.copy(downloadProgress = null) }
+                throw e
+            } catch (e: Exception) {
+                _voiceOverState.update {
+                    it.copy(
+                        downloadProgress = null,
+                        errorMessage = e.localizedMessage ?: "Voice download failed.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun deleteVoicePack(voiceId: String) {
+        viewModelScope.launch {
+            ttsEngine.release()
+            modelDownloader.deleteVoice(voiceId)
+            refreshInstalledVoices()
+        }
+    }
+
+    fun selectVoiceProfile(project: ProjectEntity, voiceId: String) {
+        viewModelScope.launch {
+            dao.updateProject(project.copy(selectedVoiceId = voiceId, updatedAt = System.currentTimeMillis()))
+            settingsRepo.saveVoiceDefaults(voiceId, project.voiceSpeed)
+        }
+    }
+
+    fun updateVoiceSpeed(project: ProjectEntity, speed: Float) {
+        viewModelScope.launch {
+            dao.updateProject(project.copy(voiceSpeed = speed, updatedAt = System.currentTimeMillis()))
+            settingsRepo.saveVoiceDefaults(project.selectedVoiceId, speed)
+        }
+    }
+
+    fun previewVoiceSample(projectId: Long, voiceId: String, speed: Float) {
+        viewModelScope.launch {
+            try {
+                if (!modelDownloader.isVoiceInstalled(voiceId)) {
+                    error("Download ${VoiceProfile.byId(voiceId).displayName} ONNX pack first.")
+                }
+                val sampleFile = File(appContext.cacheDir, "preview_${voiceId}.wav")
+                val sampleText = "မင်္ဂလာပါ။ ကျွန်တော်တို့ ရုပ်ရှင်ဇာတ်လမ်းအကျဉ်းကို စတင်ကြည့်ရှုကြပါစို့။"
+                updateVoiceOverProjectState(projectId) {
+                    it.copy(generationProgressText = "Synthesizing preview on CPU...", errorMessage = null)
+                }
+                ttsMutex.withLock {
+                    ttsEngine.synthesizeToWav(sampleText, voiceId, speed, sampleFile)
+                }
+                updateVoiceOverProjectState(projectId) { it.copy(generationProgressText = "") }
+                togglePlayAudio(sampleFile.absolutePath)
+            } catch (e: Exception) {
+                updateVoiceOverProjectState(projectId) {
+                    it.copy(
+                        generationProgressText = "",
+                        errorMessage = e.localizedMessage ?: "Preview failed.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun setVoiceEngine(engine: String) {
+        viewModelScope.launch {
+            settingsRepo.saveVoiceEngine(engine)
+        }
+    }
+
+    fun saveVoxCpmConfig(
+        serverUrl: String,
+        hfToken: String,
+        controlInstruction: String,
+        promptText: String,
+        usePromptText: Boolean,
+        denoise: Boolean,
+        cfgValue: Float,
+    ) {
+        viewModelScope.launch {
+            settingsRepo.saveVoxCpmConfig(
+                serverUrl = serverUrl,
+                hfToken = hfToken,
+                controlInstruction = controlInstruction,
+                promptText = promptText,
+                usePromptText = usePromptText,
+                denoise = denoise,
+                cfgValue = cfgValue,
+            )
+        }
+    }
+
+    fun importVoxCpmReferenceSample(projectId: Long, uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val displayName = resolveUriDisplayName(uri).ifBlank { "voice_sample.wav" }
+                val ext = displayName.substringAfterLast('.', "wav")
+                    .lowercase()
+                    .takeIf { it in setOf("wav", "mp3", "m4a", "ogg", "opus", "flac", "mp4") }
+                    ?: "wav"
+                val samplesDir = File(appContext.filesDir, "voice_samples").apply { mkdirs() }
+                val dest = File(samplesDir, "voxcpm_ref.$ext")
+                // Remove old reference files with different extensions
+                samplesDir.listFiles()?.forEach { old ->
+                    if (old.name.startsWith("voxcpm_ref.") && old.absolutePath != dest.absolutePath) {
+                        old.delete()
+                    }
+                }
+                val input = appContext.contentResolver.openInputStream(uri)
+                    ?: error("Could not read selected audio file.")
+                input.use { src ->
+                    dest.outputStream().use { out ->
+                        src.copyTo(out)
+                    }
+                }
+                if (dest.length() < 1024L) {
+                    dest.delete()
+                    error("Selected audio file is empty or too short.")
+                }
+                settingsRepo.saveVoxCpmReferenceAudio(dest.absolutePath, displayName)
+                val durSec = VoxCpm2Client.readAudioDurationMs(dest) / 1000f
+                val durLabel = if (durSec > 0f) String.format(java.util.Locale.US, " (%.1fs)", durSec) else ""
+                updateVoiceOverProjectState(projectId) {
+                    it.copy(
+                        errorMessage = null,
+                        infoMessage = "Reference sample loaded: $displayName$durLabel",
+                    )
+                }
+            } catch (e: Exception) {
+                updateVoiceOverProjectState(projectId) {
+                    it.copy(errorMessage = e.localizedMessage ?: "Could not import audio sample.")
+                }
+            }
+        }
+    }
+
+    fun startRecordingVoxCpmSample(projectId: Long) {
+        if (sampleRecordJob?.isActive == true) return
+        stopAudioPlayback()
+        sampleRecordJob = viewModelScope.launch {
+            try {
+                val samplesDir = File(appContext.filesDir, "voice_samples").apply { mkdirs() }
+                val dest = File(samplesDir, "voxcpm_ref.wav")
+                samplesDir.listFiles()?.forEach { old ->
+                    if (old.name.startsWith("voxcpm_ref.") && old.absolutePath != dest.absolutePath) {
+                        old.delete()
+                    }
+                }
+                _voiceOverState.update {
+                    it.copy(isRecordingSample = true, recordingSeconds = 0, errorMessage = null, infoMessage = null)
+                }
+                val durationMs = sampleRecorder.recordWav(dest) { sec ->
+                    _voiceOverState.update { it.copy(recordingSeconds = sec) }
+                }
+                val label = String.format(java.util.Locale.US, "Recorded sample (%.1fs)", durationMs / 1000f)
+                settingsRepo.saveVoxCpmReferenceAudio(dest.absolutePath, label)
+                _voiceOverState.update {
+                    it.copy(isRecordingSample = false, recordingSeconds = 0)
+                }
+                updateVoiceOverProjectState(projectId) {
+                    it.copy(errorMessage = null, infoMessage = "Saved $label for VoxCPM2 cloning.")
+                }
+            } catch (e: CancellationException) {
+                _voiceOverState.update { it.copy(isRecordingSample = false, recordingSeconds = 0) }
+                throw e
+            } catch (e: Exception) {
+                _voiceOverState.update { it.copy(isRecordingSample = false, recordingSeconds = 0) }
+                updateVoiceOverProjectState(projectId) {
+                    it.copy(errorMessage = e.localizedMessage ?: "Voice recording failed.")
+                }
+            } finally {
+                sampleRecordJob = null
+            }
+        }
+    }
+
+    fun stopRecordingVoxCpmSample() {
+        sampleRecorder.stop()
+    }
+
+    fun clearVoxCpmReferenceSample() {
+        viewModelScope.launch(Dispatchers.IO) {
+            stopAudioPlayback()
+            val current = settingsRepo.getCurrentSettings().voxCpmRefAudioPath
+            if (current.isNotBlank()) {
+                runCatching { File(current).delete() }
+            }
+            settingsRepo.saveVoxCpmReferenceAudio("", "")
+        }
+    }
+
+    fun testVoxCpmConnection(projectId: Long) {
+        viewModelScope.launch {
+            val s = settingsRepo.getCurrentSettings()
+            _voiceOverState.update { it.copy(isTestingVoxCpm = true) }
+            updateVoiceOverProjectState(projectId) { it.copy(errorMessage = null, infoMessage = null) }
+            val result = voxCpm2Client.testConnection(
+                rawServerUrl = s.voxCpmServerUrl.ifBlank { DEFAULT_VOXCPM2_SERVER_URL },
+                hfToken = s.hfToken,
+            )
+            _voiceOverState.update { it.copy(isTestingVoxCpm = false) }
+            result.fold(
+                onSuccess = { msg ->
+                    updateVoiceOverProjectState(projectId) { it.copy(infoMessage = msg) }
+                },
+                onFailure = { err ->
+                    updateVoiceOverProjectState(projectId) {
+                        it.copy(errorMessage = err.localizedMessage ?: "Could not connect to VoxCPM2 server.")
+                    }
+                },
+            )
+        }
+    }
+
+    fun previewVoxCpmVoice(projectId: Long) {
+        viewModelScope.launch {
+            try {
+                val s = settingsRepo.getCurrentSettings()
+                val refFile = s.voxCpmRefAudioPath.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() }
+                if (refFile == null && s.voxCpmControlInstruction.isBlank()) {
+                    error("Add a voice sample (or enter a Voice Style description) first.")
+                }
+                updateVoiceOverProjectState(projectId) {
+                    it.copy(
+                        isGenerating = true,
+                        generationProgressText = "Uploading sample & generating VoxCPM2 preview...",
+                        errorMessage = null,
+                        infoMessage = null,
+                    )
+                }
+                val remoteRefPath = if (refFile != null) {
+                    voxCpm2Client.uploadReferenceAudio(s.voxCpmServerUrl, s.hfToken, refFile)
+                } else {
+                    null
+                }
+                val sampleFile = File(appContext.cacheDir, "preview_voxcpm2.wav")
+                val sampleText = "မင်္ဂလာပါ။ ကျွန်တော်တို့ ရုပ်ရှင်ဇာတ်လမ်းအကျဉ်းကို စတင်ကြည့်ရှုကြပါစို့။"
+                voxCpm2Client.synthesizeToWav(
+                    request = VoxCpm2Request(
+                        serverUrl = s.voxCpmServerUrl,
+                        hfToken = s.hfToken,
+                        text = sampleText,
+                        controlInstruction = s.voxCpmControlInstruction,
+                        uploadedRefPath = remoteRefPath,
+                        usePromptText = s.voxCpmUsePromptText,
+                        promptText = s.voxCpmPromptText,
+                        cfgValue = s.voxCpmCfgValue,
+                        denoise = s.voxCpmDenoise,
+                    ),
+                    outputWavFile = sampleFile,
+                )
+                updateVoiceOverProjectState(projectId) {
+                    it.copy(
+                        isGenerating = false,
+                        generationProgressText = "",
+                        infoMessage = "VoxCPM2 preview ready (48 kHz).",
+                    )
+                }
+                togglePlayAudio(sampleFile.absolutePath)
+            } catch (e: CancellationException) {
+                updateVoiceOverProjectState(projectId) { it.copy(isGenerating = false, generationProgressText = "") }
+                throw e
+            } catch (e: Exception) {
+                updateVoiceOverProjectState(projectId) {
+                    it.copy(
+                        isGenerating = false,
+                        generationProgressText = "",
+                        errorMessage = e.localizedMessage ?: "VoxCPM2 preview failed.",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun resolveUriDisplayName(uri: Uri): String {
+        return runCatching {
+            appContext.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+        }.getOrNull().orEmpty()
+    }
+
+    fun generateAllVoiceOvers(projectId: Long) {
+        if (voiceJobs[projectId]?.isActive == true) return
+        val job = viewModelScope.launch {
+            try {
+                val project = dao.getProject(projectId) ?: error("Project not found.")
+                val segments = dao.getSegments(projectId)
+                if (segments.isEmpty()) error("No segments found.")
+                val currentSettings = settingsRepo.getCurrentSettings()
+                val useVoxCpm2 = currentSettings.voiceEngine == VOICE_ENGINE_VOXCPM2
+
+                val voiceDir = File(File(project.videoPath).parentFile ?: appContext.filesDir, "voiceovers").apply {
+                    mkdirs()
+                }
+
+                if (useVoxCpm2) {
+                    val refFile = currentSettings.voxCpmRefAudioPath
+                        .takeIf { it.isNotBlank() }
+                        ?.let { File(it) }
+                        ?.takeIf { it.exists() }
+                    if (refFile == null && currentSettings.voxCpmControlInstruction.isBlank()) {
+                        error("Please pick/record a voice sample or enter a Voice Style description for VoxCPM2.")
+                    }
+
+                    dao.updateProject(project.copy(step4Status = StepStatus.IN_PROGRESS.name))
+                    updateVoiceOverProjectState(projectId) {
+                        it.copy(
+                            isGenerating = true,
+                            currentSegmentIndex = 0,
+                            totalSegments = segments.size,
+                            generationProgressText = if (refFile != null) {
+                                "Uploading voice sample to VoxCPM2..."
+                            } else {
+                                "Connecting to VoxCPM2 server..."
+                            },
+                            errorMessage = null,
+                            infoMessage = null,
+                        )
+                    }
+
+                    val remoteRefPath = if (refFile != null) {
+                        voxCpm2Client.uploadReferenceAudio(
+                            rawServerUrl = currentSettings.voxCpmServerUrl,
+                            hfToken = currentSettings.hfToken,
+                            audioFile = refFile,
+                        )
+                    } else {
+                        null
+                    }
+
+                    var generatedCount = 0
+                    segments.forEachIndexed { idx, seg ->
+                        currentCoroutineContext().ensureActive()
+                        val textToSpeak = seg.translatedText.ifBlank { seg.sourceText }.trim()
+                        if (textToSpeak.isNotBlank()) {
+                            updateVoiceOverProjectState(projectId) {
+                                it.copy(
+                                    currentSegmentIndex = idx + 1,
+                                    totalSegments = segments.size,
+                                    generationProgressText =
+                                        "VoxCPM2 • Segment ${idx + 1}/${segments.size} (48 kHz clone)...",
+                                )
+                            }
+                            val wavFile = File(voiceDir, "seg_${seg.id}_voxcpm2.wav")
+                            val durationMs = voxCpm2Client.synthesizeToWav(
+                                request = VoxCpm2Request(
+                                    serverUrl = currentSettings.voxCpmServerUrl,
+                                    hfToken = currentSettings.hfToken,
+                                    text = textToSpeak,
+                                    controlInstruction = currentSettings.voxCpmControlInstruction,
+                                    uploadedRefPath = remoteRefPath,
+                                    usePromptText = currentSettings.voxCpmUsePromptText,
+                                    promptText = currentSettings.voxCpmPromptText,
+                                    cfgValue = currentSettings.voxCpmCfgValue,
+                                    denoise = currentSettings.voxCpmDenoise,
+                                ),
+                                outputWavFile = wavFile,
+                            )
+                            dao.updateSegment(
+                                seg.copy(
+                                    voiceAudioPath = wavFile.absolutePath,
+                                    voiceDurationMs = durationMs,
+                                    voiceIdUsed = "voxcpm2",
+                                )
+                            )
+                            generatedCount++
+                        }
+                    }
+
+                    val latest = dao.getProject(projectId) ?: project
+                    dao.updateProject(
+                        latest.copy(
+                            step4Status = StepStatus.COMPLETED.name,
+                            step5Status = if (latest.step5Status == StepStatus.LOCKED.name) StepStatus.READY.name else latest.step5Status,
+                            updatedAt = System.currentTimeMillis(),
+                        )
+                    )
+                    updateVoiceOverProjectState(projectId) {
+                        it.copy(
+                            isGenerating = false,
+                            generationProgressText = "Generated $generatedCount clips with VoxCPM2 (48 kHz)",
+                            infoMessage = "All voiceovers cloned with OpenBMB VoxCPM2.",
+                        )
+                    }
+                    return@launch
+                }
+
+                // Default: Nara Mini v1 local ONNX CPU synthesis
+                if (!modelDownloader.isVoiceInstalled(project.selectedVoiceId)) {
+                    error("Please download the ${VoiceProfile.byId(project.selectedVoiceId).displayName} ONNX model pack first.")
+                }
+
+                dao.updateProject(project.copy(step4Status = StepStatus.IN_PROGRESS.name))
+
+                updateVoiceOverProjectState(projectId) {
+                    it.copy(
+                        isGenerating = true,
+                        currentSegmentIndex = 0,
+                        totalSegments = segments.size,
+                        generationProgressText = "Waiting for local TTS engine...",
+                        errorMessage = null,
+                        infoMessage = null,
+                    )
+                }
+
+                segments.forEachIndexed { idx, seg ->
+                    val textToSpeak = seg.translatedText.ifBlank { seg.sourceText }.trim()
+                    if (textToSpeak.isNotBlank()) {
+                        val wavFile = File(voiceDir, "seg_${seg.id}_${project.selectedVoiceId}.wav")
+                        val durationMs = ttsMutex.withLock {
+                            ttsEngine.synthesizeToWav(
+                                text = textToSpeak,
+                                voiceId = project.selectedVoiceId,
+                                speed = project.voiceSpeed,
+                                outputWavFile = wavFile,
+                            ) { chunkIdx, chunkTotal ->
+                                updateVoiceOverProjectState(projectId) {
+                                    it.copy(
+                                        currentSegmentIndex = idx + 1,
+                                        totalSegments = segments.size,
+                                        generationProgressText =
+                                            "Segment ${idx + 1}/${segments.size} (chunk $chunkIdx/$chunkTotal) • 24kHz Mono",
+                                    )
+                                }
+                            }
+                        }
+                        dao.updateSegment(
+                            seg.copy(
+                                voiceAudioPath = wavFile.absolutePath,
+                                voiceDurationMs = durationMs,
+                                voiceIdUsed = project.selectedVoiceId,
+                            )
+                        )
+                    }
+                }
+
+                val latest = dao.getProject(projectId) ?: project
+                dao.updateProject(
+                    latest.copy(
+                        step4Status = StepStatus.COMPLETED.name,
+                        step5Status = if (latest.step5Status == StepStatus.LOCKED.name) StepStatus.READY.name else latest.step5Status,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                )
+
+                updateVoiceOverProjectState(projectId) {
+                    it.copy(
+                        isGenerating = false,
+                        generationProgressText = "Generated ${segments.size} voiceover clips (24 kHz Mono)",
+                        infoMessage = "All voiceovers generated locally on CPU.",
+                    )
+                }
+            } catch (e: CancellationException) {
+                dao.getProject(projectId)?.let { p ->
+                    if (p.step4Status == StepStatus.IN_PROGRESS.name) {
+                        dao.updateProject(p.copy(step4Status = StepStatus.READY.name))
+                    }
+                }
+                updateVoiceOverProjectState(projectId) { it.copy(isGenerating = false, generationProgressText = "Cancelled") }
+                throw e
+            } catch (e: Exception) {
+                dao.getProject(projectId)?.let { p ->
+                    dao.updateProject(p.copy(step4Status = StepStatus.ERROR.name))
+                }
+                updateVoiceOverProjectState(projectId) {
+                    it.copy(
+                        isGenerating = false,
+                        errorMessage = e.localizedMessage ?: "Voiceover synthesis failed.",
+                    )
+                }
+            } finally {
+                voiceJobs.remove(projectId)
+            }
+        }
+        voiceJobs[projectId] = job
+    }
+
+    fun cancelVoiceGeneration(projectId: Long) {
+        voiceJobs.remove(projectId)?.cancel()
+    }
+
+    fun togglePlayAudio(path: String) {
+        if (_voiceOverState.value.playingAudioPath == path) {
+            stopAudioPlayback()
+            return
+        }
+        stopAudioPlayback()
+        runCatching {
+            val mp = MediaPlayer().apply {
+                setDataSource(path)
+                setOnCompletionListener {
+                    _voiceOverState.update { it.copy(playingAudioPath = null) }
+                    it.release()
+                    if (mediaPlayer === it) mediaPlayer = null
+                }
+                prepare()
+                start()
+            }
+            mediaPlayer = mp
+            _voiceOverState.update { it.copy(playingAudioPath = path) }
+        }.onFailure { err ->
+            _voiceOverState.update {
+                it.copy(errorMessage = err.localizedMessage ?: "Cannot play audio file.")
+            }
+        }
+    }
+
+    fun stopAudioPlayback() {
+        runCatching {
+            mediaPlayer?.stop()
+            mediaPlayer?.release()
+        }
+        mediaPlayer = null
+        _voiceOverState.update { it.copy(playingAudioPath = null) }
+    }
+
+    // ==================== Step 5: On-Device Audio-Synced Video Render ====================
+
+    fun updateRenderSettings(
+        project: ProjectEntity,
+        syncMode: SyncMode = SyncMode.valueOf(project.syncMode),
+        burnSubtitles: Boolean = project.burnSubtitles,
+        originalAudioVolume: Float = project.originalAudioVolume,
+    ) {
+        viewModelScope.launch {
+            dao.updateProject(
+                project.copy(
+                    syncMode = syncMode.name,
+                    burnSubtitles = burnSubtitles,
+                    originalAudioVolume = originalAudioVolume,
+                    updatedAt = System.currentTimeMillis(),
+                )
+            )
+        }
+    }
+
+    fun saveSubtitleStyle(fontId: String, fontSizePx: Float, showBackdrop: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.saveSubtitleStyle(fontId, fontSizePx, showBackdrop)
+        }
+    }
+
+    fun saveRenderAudioCodec(voiceSpeed: Float, pitchSemitones: Float, videoCodec: String) {
+        viewModelScope.launch {
+            settingsRepo.saveRenderAudioCodec(voiceSpeed, pitchSemitones, videoCodec)
+        }
+    }
+
+    fun extractProjectThumbnailFrames(projectId: Long) {
+        viewModelScope.launch {
+            try {
+                val project = dao.getProject(projectId) ?: error("Project not found.")
+                val sourceFile = project.exportedVideoPath
+                    .takeIf { it.isNotBlank() }
+                    ?.let { File(it) }
+                    ?.takeIf { it.exists() }
+                    ?: File(project.videoPath)
+                if (!sourceFile.exists()) error("Video file not found for frame extraction.")
+
+                updateRenderState(projectId) {
+                    it.copy(isExtractingFrames = true, errorMessage = null, infoMessage = null)
+                }
+                val frames = VideoFrameExtractor.extractFrames(
+                    videoFile = sourceFile,
+                    durationMsHint = project.durationMs,
+                    frameCount = 6,
+                    maxWidthPx = 640,
+                )
+                if (frames.isEmpty()) error("Could not extract any frames from this video.")
+                updateRenderState(projectId) {
+                    it.copy(
+                        isExtractingFrames = false,
+                        extractedFrames = frames,
+                        selectedFrameTimestampMs = frames.first().timestampMs,
+                        infoMessage = "Extracted ${frames.size} thumbnail frames.",
+                    )
+                }
+            } catch (e: Exception) {
+                updateRenderState(projectId) {
+                    it.copy(
+                        isExtractingFrames = false,
+                        errorMessage = e.localizedMessage ?: "Frame extraction failed.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun extractCustomThumbnailFrame(projectId: Long, timestampMs: Long) {
+        viewModelScope.launch {
+            try {
+                val project = dao.getProject(projectId) ?: error("Project not found.")
+                val sourceFile = project.exportedVideoPath
+                    .takeIf { it.isNotBlank() }
+                    ?.let { File(it) }
+                    ?.takeIf { it.exists() }
+                    ?: File(project.videoPath)
+                if (!sourceFile.exists()) error("Video file not found for frame extraction.")
+
+                updateRenderState(projectId) { it.copy(isExtractingFrames = true, errorMessage = null) }
+                val frame = VideoFrameExtractor.extractFrameAt(
+                    videoFile = sourceFile,
+                    timestampMs = timestampMs,
+                    maxWidthPx = 960,
+                ) ?: error("Could not extract frame at ${VideoMetadataHelper.formatDuration(timestampMs)}.")
+
+                updateRenderState(projectId) { current ->
+                    val merged = (current.extractedFrames + frame)
+                        .distinctBy { it.timestampMs }
+                        .sortedBy { it.timestampMs }
+                    current.copy(
+                        isExtractingFrames = false,
+                        extractedFrames = merged,
+                        selectedFrameTimestampMs = frame.timestampMs,
+                    )
+                }
+            } catch (e: Exception) {
+                updateRenderState(projectId) {
+                    it.copy(
+                        isExtractingFrames = false,
+                        errorMessage = e.localizedMessage ?: "Custom frame extraction failed.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectExtractedFrame(projectId: Long, timestampMs: Long) {
+        updateRenderState(projectId) { it.copy(selectedFrameTimestampMs = timestampMs) }
+    }
+
+    fun applyExtractedThumbnail(projectId: Long, timestampMs: Long, saveToGallery: Boolean) {
+        viewModelScope.launch {
+            try {
+                val project = dao.getProject(projectId) ?: error("Project not found.")
+                val cached = _renderStates.value[projectId]?.extractedFrames
+                    ?.firstOrNull { it.timestampMs == timestampMs }
+                val sourceFile = project.exportedVideoPath
+                    .takeIf { it.isNotBlank() }
+                    ?.let { File(it) }
+                    ?.takeIf { it.exists() }
+                    ?: File(project.videoPath)
+
+                // Re-extract high-res frame when saving to Gallery or if cache missed
+                val hiResFrame = if (saveToGallery || cached == null) {
+                    VideoFrameExtractor.extractFrameAt(sourceFile, timestampMs, maxWidthPx = 1280)
+                } else {
+                    null
+                }
+                val bitmapToSave = hiResFrame?.bitmap ?: cached?.bitmap
+                    ?: error("Extract a frame first.")
+
+                val projectDir = File(project.videoPath).parentFile ?: appContext.filesDir
+                val thumbFile = File(projectDir, "thumb.jpg")
+                VideoFrameExtractor.saveBitmapAsJpeg(bitmapToSave, thumbFile, quality = 92)
+
+                dao.updateProject(
+                    project.copy(
+                        thumbnailPath = thumbFile.absolutePath,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                )
+
+                val msg = if (saveToGallery) {
+                    VideoFrameExtractor.saveThumbnailToGallery(appContext, thumbFile, project.name)
+                    "Thumbnail updated & saved to Pictures/RecapStudio."
+                } else {
+                    "Project thumbnail updated (${VideoMetadataHelper.formatDuration(timestampMs)})."
+                }
+                updateRenderState(projectId) {
+                    it.copy(errorMessage = null, infoMessage = msg)
+                }
+            } catch (e: Exception) {
+                updateRenderState(projectId) {
+                    it.copy(errorMessage = e.localizedMessage ?: "Failed to save thumbnail.")
+                }
+            }
+        }
+    }
+
+    fun startOnDeviceRender(projectId: Long, targetHeight: Int?) {
+        if (renderJobs[projectId]?.isActive == true) return
+        val renderer = OnDeviceVideoRenderer(appContext)
+        activeRenderers[projectId] = renderer
+        val job = viewModelScope.launch {
+            try {
+                val project = dao.getProject(projectId) ?: error("Project not found.")
+                val segments = dao.getSegments(projectId)
+                val syncMode = SyncMode.valueOf(project.syncMode)
+                val currentSettings = settingsRepo.getCurrentSettings()
+
+                dao.updateProject(project.copy(step5Status = StepStatus.IN_PROGRESS.name))
+                updateRenderState(projectId) { prev ->
+                    prev.copy(
+                        isRendering = true,
+                        progress = RenderProgress(2, "Preparing local composition..."),
+                        errorMessage = null,
+                        infoMessage = null,
+                    )
+                }
+
+                val exportDir = File(appContext.filesDir, "exports").apply { mkdirs() }
+                val outFile = File(exportDir, "recap_${project.id}_${System.currentTimeMillis()}.mp4")
+
+                renderer.renderRecapVideo(
+                    project = project,
+                    segments = segments,
+                    syncMode = syncMode,
+                    burnSubtitles = project.burnSubtitles,
+                    subtitleFontId = currentSettings.subtitleFontId,
+                    subtitleFontSizePx = currentSettings.subtitleFontSizePx,
+                    showSubtitleBackdrop = currentSettings.subtitleShowBackdrop,
+                    originalAudioVolume = project.originalAudioVolume,
+                    targetHeight = targetHeight,
+                    voiceSpeed = currentSettings.renderVoiceSpeed,
+                    voicePitchSemitones = currentSettings.renderVoicePitchSemitones,
+                    preferHevc = currentSettings.preferHevc,
+                    outputFile = outFile,
+                ) { prog ->
+                    updateRenderState(projectId) { it.copy(progress = prog) }
+                }
+
+                val latest = dao.getProject(projectId) ?: project
+                dao.updateProject(
+                    latest.copy(
+                        step5Status = StepStatus.COMPLETED.name,
+                        exportedVideoPath = outFile.absolutePath,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                )
+
+                updateRenderState(projectId) {
+                    it.copy(
+                        isRendering = false,
+                        progress = RenderProgress(100, "Rendered locally on device"),
+                        infoMessage = "Video rendered on device successfully.",
+                        errorMessage = null,
+                    )
+                }
+            } catch (e: CancellationException) {
+                renderer.cancelRender()
+                dao.getProject(projectId)?.let { p ->
+                    if (p.step5Status == StepStatus.IN_PROGRESS.name) {
+                        dao.updateProject(p.copy(step5Status = StepStatus.READY.name))
+                    }
+                }
+                updateRenderState(projectId) { it.copy(isRendering = false) }
+                throw e
+            } catch (e: Exception) {
+                dao.getProject(projectId)?.let { p ->
+                    dao.updateProject(p.copy(step5Status = StepStatus.ERROR.name))
+                }
+                updateRenderState(projectId) {
+                    it.copy(
+                        isRendering = false,
+                        errorMessage = e.localizedMessage ?: "On-device rendering failed.",
+                    )
+                }
+            } finally {
+                activeRenderers.remove(projectId)
+                renderJobs.remove(projectId)
+            }
+        }
+        renderJobs[projectId] = job
+    }
+
+    fun cancelRender(projectId: Long) {
+        activeRenderers.remove(projectId)?.cancelRender()
+        renderJobs.remove(projectId)?.cancel()
+    }
+
+    fun saveRenderedVideoToGallery(project: ProjectEntity) {
+        val projectId = project.id
+        viewModelScope.launch {
+            try {
+                val file = File(project.exportedVideoPath)
+                if (!file.exists()) error("Rendered MP4 file not found.")
+                VideoMetadataHelper.saveVideoToGallery(appContext, file, project.name)
+                updateRenderState(projectId) {
+                    it.copy(infoMessage = "Saved to Movies/RecapStudio in your Gallery.")
+                }
+            } catch (e: Exception) {
+                updateRenderState(projectId) {
+                    it.copy(errorMessage = e.localizedMessage ?: "Failed to save to gallery.")
+                }
+            }
+        }
+    }
+
+    fun clearRenderMessages(projectId: Long) {
+        updateRenderState(projectId) { it.copy(errorMessage = null, infoMessage = null) }
+    }
+
+    fun clearVoiceOverMessages(projectId: Long) {
+        updateVoiceOverProjectState(projectId) { it.copy(errorMessage = null, infoMessage = null) }
+        _voiceOverState.update { it.copy(errorMessage = null, infoMessage = null) }
+    }
+
+    // ==================== Bilibili Downloader ====================
+
+    fun fetchBilibiliVideo(url: String) {
+        viewModelScope.launch {
+            _bilibiliState.update {
+                it.copy(
+                    lastInputUrl = url,
+                    isFetching = true,
+                    errorMessage = null,
+                    infoMessage = null,
+                )
+            }
+            try {
+                val info = bilibiliService.fetchVideoInfo(url)
+                _bilibiliState.update { state ->
+                    val updatedHistory = (listOf(info) + state.history.filterNot { it.bvid == info.bvid }).take(10)
+                    state.copy(
+                        isFetching = false,
+                        currentInfo = info,
+                        history = updatedHistory,
+                    )
+                }
+            } catch (e: Exception) {
+                _bilibiliState.update {
+                    it.copy(
+                        isFetching = false,
+                        errorMessage = e.localizedMessage ?: "Failed to fetch Bilibili link.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun toggleBilibiliPage(cid: Long) {
+        _bilibiliState.update { state ->
+            val info = state.currentInfo ?: return@update state
+            val updated = info.copy(
+                pages = info.pages.map { p ->
+                    if (p.cid == cid) p.copy(selected = !p.selected) else p
+                }
+            )
+            state.copy(currentInfo = updated)
+        }
+    }
+
+    fun selectAllBilibiliPages(selected: Boolean) {
+        _bilibiliState.update { state ->
+            val info = state.currentInfo ?: return@update state
+            state.copy(currentInfo = info.copy(pages = info.pages.map { it.copy(selected = selected) }))
+        }
+    }
+
+    fun selectBilibiliQuality(qn: Int) {
+        _bilibiliState.update { it.copy(selectedQn = qn) }
+    }
+
+    fun downloadSelectedBilibiliPages() {
+        val current = _bilibiliState.value
+        val info = current.currentInfo ?: return
+        val pages = info.pages.filter { it.selected }
+        if (pages.isEmpty()) return
+
+        viewModelScope.launch {
+            _bilibiliState.update {
+                it.copy(
+                    isDownloading = true,
+                    downloadProgress = 0,
+                    downloadStatusText = "Starting Bilibili download...",
+                    errorMessage = null,
+                    infoMessage = null,
+                )
+            }
+            try {
+                pages.forEachIndexed { idx, page ->
+                    bilibiliService.downloadPageToGallery(
+                        context = appContext,
+                        info = info,
+                        page = page,
+                        qn = current.selectedQn,
+                    ) { pct ->
+                        _bilibiliState.update {
+                            it.copy(
+                                downloadProgress = pct,
+                                downloadStatusText = "Downloading part ${idx + 1}/${pages.size}: $pct%",
+                            )
+                        }
+                    }
+                }
+                _bilibiliState.update {
+                    it.copy(
+                        isDownloading = false,
+                        downloadProgress = 100,
+                        infoMessage = "Saved ${pages.size} video part(s) to Movies/RecapStudio.",
+                    )
+                }
+            } catch (e: CancellationException) {
+                _bilibiliState.update { it.copy(isDownloading = false) }
+                throw e
+            } catch (e: Exception) {
+                _bilibiliState.update {
+                    it.copy(
+                        isDownloading = false,
+                        errorMessage = e.localizedMessage ?: "Bilibili download failed.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearBilibiliHistory() {
+        _bilibiliState.update { it.copy(history = emptyList()) }
+    }
+
+    fun removeBilibiliHistoryItem(bvid: String) {
+        _bilibiliState.update { state ->
+            state.copy(history = state.history.filterNot { it.bvid == bvid })
+        }
+    }
+
+    fun clearBilibiliMessages() {
+        _bilibiliState.update { it.copy(errorMessage = null, infoMessage = null) }
+    }
+
+    // ==================== Episode Maker ====================
+
+    fun pickEpisodeSourceVideo(uri: Uri) {
+        viewModelScope.launch {
+            _episodeState.update { it.copy(errorMessage = null, infoMessage = null) }
+            try {
+                val probe = VideoMetadataHelper.probeVideo(appContext, uri)
+                _episodeState.update { it.copy(probeResult = probe) }
+            } catch (e: Exception) {
+                _episodeState.update {
+                    it.copy(errorMessage = e.localizedMessage ?: "Unable to open selected video.")
+                }
+            }
+        }
+    }
+
+    fun cutAndSaveEpisodes(rangesMs: List<Pair<Long, Long>>) {
+        val probe = _episodeState.value.probeResult ?: return
+        if (rangesMs.isEmpty()) return
+
+        viewModelScope.launch {
+            _episodeState.update {
+                it.copy(
+                    isSplitting = true,
+                    currentPart = 0,
+                    totalParts = rangesMs.size,
+                    errorMessage = null,
+                    infoMessage = null,
+                )
+            }
+            try {
+                val saved = FastVideoTools.splitVideoIntoEpisodes(
+                    context = appContext,
+                    sourceUri = probe.uri,
+                    baseTitle = probe.displayName,
+                    rangesMs = rangesMs,
+                ) { idx, total ->
+                    _episodeState.update { it.copy(currentPart = idx, totalParts = total) }
+                }
+                _episodeState.update {
+                    it.copy(
+                        isSplitting = false,
+                        infoMessage = "Saved ${saved.size} episode(s) to Movies/RecapStudio.",
+                    )
+                }
+            } catch (e: CancellationException) {
+                _episodeState.update { it.copy(isSplitting = false) }
+                throw e
+            } catch (e: Exception) {
+                _episodeState.update {
+                    it.copy(
+                        isSplitting = false,
+                        errorMessage = e.localizedMessage ?: "Failed splitting video.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearEpisodeMessages() {
+        _episodeState.update { it.copy(errorMessage = null, infoMessage = null) }
+    }
+
+    // ==================== Combine Clips ====================
+
+    fun addCombineClips(uris: List<Uri>) {
+        viewModelScope.launch {
+            _combineState.update { it.copy(errorMessage = null, infoMessage = null) }
+            try {
+                val probed = uris.map { uri -> VideoMetadataHelper.probeVideo(appContext, uri) }
+                _combineState.update { state ->
+                    val merged = (state.clips + probed).take(30)
+                    state.copy(clips = merged)
+                }
+            } catch (e: Exception) {
+                _combineState.update {
+                    it.copy(errorMessage = e.localizedMessage ?: "Failed reading one of the selected videos.")
+                }
+            }
+        }
+    }
+
+    fun moveCombineClip(fromIdx: Int, toIdx: Int) {
+        _combineState.update { state ->
+            val list = state.clips.toMutableList()
+            if (fromIdx !in list.indices || toIdx !in list.indices) return@update state
+            val item = list.removeAt(fromIdx)
+            list.add(toIdx, item)
+            state.copy(clips = list)
+        }
+    }
+
+    fun removeCombineClip(index: Int) {
+        _combineState.update { state ->
+            val list = state.clips.toMutableList()
+            if (index !in list.indices) return@update state
+            list.removeAt(index)
+            state.copy(clips = list)
+        }
+    }
+
+    fun combineAndSaveClips() {
+        val clips = _combineState.value.clips
+        if (clips.size < 2) return
+
+        viewModelScope.launch {
+            _combineState.update {
+                it.copy(isCombining = true, progress = 0, errorMessage = null, infoMessage = null)
+            }
+            try {
+                FastVideoTools.combineVideos(
+                    context = appContext,
+                    clipUris = clips.map { it.uri },
+                    outputTitle = "Combined_${clips.first().displayName}",
+                ) { pct ->
+                    _combineState.update { it.copy(progress = pct) }
+                }
+                _combineState.update {
+                    it.copy(
+                        isCombining = false,
+                        progress = 100,
+                        infoMessage = "Combined ${clips.size} clips and saved to Movies/RecapStudio.",
+                    )
+                }
+            } catch (e: CancellationException) {
+                _combineState.update { it.copy(isCombining = false) }
+                throw e
+            } catch (e: Exception) {
+                _combineState.update {
+                    it.copy(
+                        isCombining = false,
+                        errorMessage = e.localizedMessage ?: "Failed combining clips.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearCombineMessages() {
+        _combineState.update { it.copy(errorMessage = null, infoMessage = null) }
+    }
+
+    // ==================== Thumbnail Maker ====================
+
+    fun pickThumbnailVideo(uri: Uri) {
+        viewModelScope.launch {
+            _thumbnailState.update { it.copy(errorMessage = null, infoMessage = null) }
+            try {
+                val probe = VideoMetadataHelper.probeVideo(appContext, uri)
+                _thumbnailState.update {
+                    it.copy(
+                        sourceBitmap = probe.previewThumbnail,
+                        isVideoSource = true,
+                        sourceDurationMs = probe.durationMs,
+                        currentPositionMs = (probe.durationMs / 4L).coerceAtLeast(0L),
+                        sourceUri = uri,
+                    )
+                }
+            } catch (e: Exception) {
+                _thumbnailState.update {
+                    it.copy(errorMessage = e.localizedMessage ?: "Could not load video frame.")
+                }
+            }
+        }
+    }
+
+    fun pickThumbnailImage(uri: Uri) {
+        viewModelScope.launch {
+            _thumbnailState.update { it.copy(errorMessage = null, infoMessage = null) }
+            try {
+                val bmp = withContext(Dispatchers.IO) {
+                    appContext.contentResolver.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream)
+                    } ?: error("Failed reading selected image.")
+                }
+                _thumbnailState.update {
+                    it.copy(
+                        sourceBitmap = bmp,
+                        isVideoSource = false,
+                        sourceDurationMs = 0L,
+                        currentPositionMs = 0L,
+                        sourceUri = uri,
+                    )
+                }
+            } catch (e: Exception) {
+                _thumbnailState.update {
+                    it.copy(errorMessage = e.localizedMessage ?: "Could not load image.")
+                }
+            }
+        }
+    }
+
+    fun seekThumbnailVideoFrame(positionMs: Long) {
+        val uri = _thumbnailState.value.sourceUri ?: return
+        _thumbnailState.update { it.copy(currentPositionMs = positionMs) }
+        frameExtractJob?.cancel()
+        frameExtractJob = viewModelScope.launch {
+            delay(120L)
+            val bmp = withContext(Dispatchers.IO) {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(appContext, uri)
+                    retriever.getFrameAtTime(
+                        positionMs.coerceAtLeast(0L) * 1000L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                    )
+                } finally {
+                    runCatching { retriever.release() }
+                }
+            }
+            if (bmp != null) {
+                _thumbnailState.update { it.copy(sourceBitmap = bmp) }
+            }
+        }
+    }
+
+    fun exportThumbnailCover(
+        headline: String,
+        badgeText: String,
+        accentColorArgb: Int,
+        showScrim: Boolean,
+        sizeTier: Int,
+    ) {
+        val bg = _thumbnailState.value.sourceBitmap ?: return
+        viewModelScope.launch {
+            _thumbnailState.update { it.copy(isBusy = true, errorMessage = null, infoMessage = null) }
+            try {
+                val rendered = withContext(Dispatchers.IO) {
+                    renderCoverBitmap1280x720(bg, headline, badgeText, accentColorArgb, showScrim, sizeTier)
+                }
+                FastVideoTools.saveThumbnailBitmapToGallery(
+                    context = appContext,
+                    bitmap = rendered,
+                    title = badgeText.ifBlank { "RecapCover" },
+                )
+                _thumbnailState.update {
+                    it.copy(
+                        isBusy = false,
+                        infoMessage = "Saved 1280×720 cover to Pictures/RecapStudio.",
+                    )
+                }
+            } catch (e: Exception) {
+                _thumbnailState.update {
+                    it.copy(
+                        isBusy = false,
+                        errorMessage = e.localizedMessage ?: "Failed exporting thumbnail.",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun renderCoverBitmap1280x720(
+        source: Bitmap,
+        headline: String,
+        badgeText: String,
+        accentColorArgb: Int,
+        showScrim: Boolean,
+        sizeTier: Int,
+    ): Bitmap {
+        val outW = 1280
+        val outH = 720
+        val output = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(output)
+
+        // Center-crop source bitmap to 16:9 canvas
+        val srcRatio = source.width.toFloat() / source.height.coerceAtLeast(1).toFloat()
+        val dstRatio = outW.toFloat() / outH.toFloat()
+        val dstRect = RectF(0f, 0f, outW.toFloat(), outH.toFloat())
+        if (srcRatio > dstRatio) {
+            val scaledW = outH * srcRatio
+            val left = (outW - scaledW) / 2f
+            dstRect.set(left, 0f, left + scaledW, outH.toFloat())
+        } else {
+            val scaledH = outW / srcRatio
+            val top = (outH - scaledH) / 2f
+            dstRect.set(0f, top, outW.toFloat(), top + scaledH)
+        }
+        canvas.drawBitmap(source, null, dstRect, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+
+        if (showScrim) {
+            val scrimPaint = Paint().apply {
+                shader = LinearGradient(
+                    0f,
+                    0f,
+                    0f,
+                    outH.toFloat(),
+                    intArrayOf(
+                        AndroidColor.argb(40, 0, 0, 0),
+                        AndroidColor.argb(70, 0, 0, 0),
+                        AndroidColor.argb(230, 0, 0, 0),
+                    ),
+                    floatArrayOf(0f, 0.45f, 1f),
+                    Shader.TileMode.CLAMP,
+                )
+            }
+            canvas.drawRect(0f, 0f, outW.toFloat(), outH.toFloat(), scrimPaint)
+        }
+
+        val cleanBadge = badgeText.trim()
+        if (cleanBadge.isNotEmpty()) {
+            val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = if (accentColorArgb == AndroidColor.parseColor("#FFFF4D29")) {
+                    AndroidColor.WHITE
+                } else {
+                    AndroidColor.parseColor("#0A0A0D")
+                }
+                textSize = 32f
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            }
+            val textW = badgeTextPaint.measureText(cleanBadge)
+            val badgeRect = RectF(48f, 44f, 48f + textW + 48f, 44f + 56f)
+            val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accentColorArgb }
+            canvas.drawRoundRect(badgeRect, 18f, 18f, badgeBgPaint)
+            canvas.drawText(cleanBadge, badgeRect.left + 24f, badgeRect.top + 39f, badgeTextPaint)
+        }
+
+        val cleanHeadline = headline.trim()
+        if (cleanHeadline.isNotEmpty()) {
+            val fontSize = when (sizeTier) {
+                0 -> 54f
+                1 -> 68f
+                else -> 82f
+            }
+            val headlinePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = AndroidColor.WHITE
+                textSize = fontSize
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                setShadowLayer(12f, 0f, 4f, AndroidColor.argb(240, 0, 0, 0))
+            }
+            val textMaxW = outW - 130
+            val layout = StaticLayout.Builder
+                .obtain(cleanHeadline, 0, cleanHeadline.length, headlinePaint, textMaxW)
+                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                .setLineSpacing(8f, 1.0f)
+                .setMaxLines(2)
+                .build()
+
+            val textTop = (outH - 48f - layout.height).coerceAtLeast(160f)
+            val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accentColorArgb }
+            canvas.drawRoundRect(
+                RectF(48f, textTop + 4f, 62f, textTop + layout.height - 4f),
+                7f,
+                7f,
+                barPaint
+            )
+            canvas.save()
+            canvas.translate(84f, textTop)
+            layout.draw(canvas)
+            canvas.restore()
+        }
+
+        return output
+    }
+
+    fun clearThumbnailMessages() {
+        _thumbnailState.update { it.copy(errorMessage = null, infoMessage = null) }
+    }
+
+    // ==================== Subtitle Mode ====================
+
+    fun pickSubtitleModeVideo(uri: Uri) {
+        viewModelScope.launch {
+            _subtitleModeState.update { it.copy(errorMessage = null, infoMessage = null) }
+            try {
+                val probe = VideoMetadataHelper.probeVideo(appContext, uri)
+                _subtitleModeState.update { it.copy(videoProbe = probe) }
+            } catch (e: Exception) {
+                _subtitleModeState.update {
+                    it.copy(errorMessage = e.localizedMessage ?: "Could not open video.")
+                }
+            }
+        }
+    }
+
+    fun pickSubtitleModeSrt(uri: Uri) {
+        viewModelScope.launch {
+            _subtitleModeState.update { it.copy(errorMessage = null, infoMessage = null) }
+            try {
+                val raw = withContext(Dispatchers.IO) {
+                    appContext.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                        ?: error("Unable to read selected SRT file.")
+                }
+                val cues = FastVideoTools.parseSrt(raw)
+                if (cues.isEmpty()) error("No valid SRT subtitle cues found in file.")
+                _subtitleModeState.update {
+                    it.copy(
+                        cues = cues,
+                        subtitleSourceLabel = ".SRT file",
+                    )
+                }
+            } catch (e: Exception) {
+                _subtitleModeState.update {
+                    it.copy(errorMessage = e.localizedMessage ?: "Failed parsing SRT file.")
+                }
+            }
+        }
+    }
+
+    fun importSubtitleCuesFromProject(project: ProjectEntity) {
+        viewModelScope.launch {
+            _subtitleModeState.update { it.copy(errorMessage = null, infoMessage = null) }
+            try {
+                val segs = dao.getSegments(project.id)
+                val cues = segs.mapNotNull { seg ->
+                    val txt = seg.translatedText.ifBlank { seg.sourceText }.trim()
+                    if (txt.isBlank() || seg.endMs <= seg.startMs) null
+                    else SubtitleCue(seg.startMs * 1000L, seg.endMs * 1000L, txt)
+                }
+                if (cues.isEmpty()) error("Selected project has no subtitle text.")
+                _subtitleModeState.update {
+                    it.copy(
+                        cues = cues,
+                        subtitleSourceLabel = project.name,
+                    )
+                }
+            } catch (e: Exception) {
+                _subtitleModeState.update {
+                    it.copy(errorMessage = e.localizedMessage ?: "Failed importing project captions.")
+                }
+            }
+        }
+    }
+
+    fun burnSubtitlesInSubtitleMode(
+        fontId: String,
+        fontSizePx: Float,
+        showBackdrop: Boolean,
+    ) {
+        val state = _subtitleModeState.value
+        val probe = state.videoProbe ?: return
+        if (state.cues.isEmpty()) return
+
+        viewModelScope.launch {
+            settingsRepo.saveSubtitleStyle(fontId, fontSizePx, showBackdrop)
+            _subtitleModeState.update {
+                it.copy(isBurning = true, progress = 0, errorMessage = null, infoMessage = null)
+            }
+            try {
+                FastVideoTools.burnSubtitlesToVideo(
+                    context = appContext,
+                    videoUri = probe.uri,
+                    cues = state.cues,
+                    fontSizeSp = fontSizePx,
+                    showBackdrop = showBackdrop,
+                    outputTitle = "${probe.displayName}_Subtitled",
+                    subtitleFontId = fontId,
+                ) { pct ->
+                    _subtitleModeState.update { it.copy(progress = pct) }
+                }
+                _subtitleModeState.update {
+                    it.copy(
+                        isBurning = false,
+                        progress = 100,
+                        infoMessage = "Saved subtitled video to Movies/RecapStudio.",
+                    )
+                }
+            } catch (e: CancellationException) {
+                _subtitleModeState.update { it.copy(isBurning = false) }
+                throw e
+            } catch (e: Exception) {
+                _subtitleModeState.update {
+                    it.copy(
+                        isBurning = false,
+                        errorMessage = e.localizedMessage ?: "Failed burning subtitles.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearSubtitleModeMessages() {
+        _subtitleModeState.update { it.copy(errorMessage = null, infoMessage = null) }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        sampleRecorder.stop()
+        stopAudioPlayback()
+        ttsEngine.release()
+    }
+}
