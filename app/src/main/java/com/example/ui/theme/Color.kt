@@ -9,10 +9,12 @@ val CardSurfaceModal = Color(0xFF18181E)
 val SubtleBorder = Color(0xFF282832)
 val SubtleBorderStrong = Color(0xFF383846)
 
-val EmberRed = Color(0xFFFF4D29)
-val EmberDeep = Color(0xFFE02B14)
-val EmberSoft = Color(0x26FF4D29)
-val EmberBorder = Color(0x66FF4D29)
+// ConerZone logo palette: electric cyan, vivid blue, and warm yellow.
+val EmberRed = Color(0xFF00CFF5) // Primary cyan
+val EmberDeep = Color(0xFF126BDE) // Secondary blue
+val EmberSoft = Color(0x2600CFF5) // Cyan tile tint
+val EmberBorder = Color(0x6600CFF5)
+val BrandAccent = Color(0xFFFFD21F) // Logo yellow accent
 
 val SuccessGreen = Color(0xFF4ADE80)
 val SuccessGreenBg = Color(0xFF122B1D)

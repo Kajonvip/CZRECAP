@@ -67,6 +67,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.local.ApiKeySettings
 import com.example.ui.components.DarkStudioCard
 import com.example.ui.components.WarningBanner
+import com.example.ui.theme.BrandAccent
 import com.example.ui.theme.CardSurface
 import com.example.ui.theme.CardSurfaceElevated
 import com.example.ui.theme.EmberDeep
