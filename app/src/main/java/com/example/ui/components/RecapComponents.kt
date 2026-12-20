@@ -307,42 +307,6 @@ fun ErrorBanner(
 }
 
 @Composable
-fun WarningBanner(
-    message: String,
-    actionLabel: String? = null,
-    onAction: (() -> Unit)? = null,
-) {
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .then(if (onAction != null) Modifier.clickable(onClick = onAction) else Modifier),
-        shape = RoundedCornerShape(14.dp),
-        color = WarningAmberBg,
-        border = BorderStroke(1.dp, WarningAmber.copy(alpha = 0.45f)),
-    ) {
-        Row(
-            modifier = Modifier.padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = message,
-                style = MaterialTheme.typography.bodyMedium,
-                color = WarningAmber,
-                modifier = Modifier.weight(1f),
-            )
-            if (actionLabel != null) {
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    text = actionLabel,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = EmberRed,
-                )
-            }
-        }
-    }
-}
-
-@Composable
 fun ShimmerSkeletonCard(modifier: Modifier = Modifier) {
     val transition = rememberInfiniteTransition(label = "shimmer")
     val translateAnim by transition.animateFloat(
