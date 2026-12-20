@@ -17,14 +17,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check ZIP and extract
+      - name: Extract Android project to repository root
         run: |
-          test -f CZ.zip
-          echo "ZIP contents:"
-          unzip -Z1 CZ.zip | head -200
-          unzip -o CZ.zip -d .
+          set -e
+          mkdir -p /tmp/cz-extract
+          unzip -o CZ.zip -d /tmp/cz-extract
+          if [ -d /tmp/cz-extract/CZ ]; then
+            cp -a /tmp/cz-extract/CZ/. .
+          else
+            cp -a /tmp/cz-extract/. .
+          fi
+          rm -rf CZ
+          echo "Root project files:"
+          ls -la
+          test -d app
 
-      - name: Commit extracted files
+      - name: Commit extracted project
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -32,6 +40,6 @@ jobs:
           if git diff --cached --quiet; then
             echo "No extracted changes to commit."
           else
-            git commit -m "Extract CZ.zip into repository"
+            git commit -m "Place extracted Android project at repository root"
             git push
           fi
