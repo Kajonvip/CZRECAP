@@ -135,7 +135,7 @@ fun SettingsScreen(
                         }
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "Keys are persisted locally in encrypted app DataStore preferences and never leave your device except when calling AssemblyAI or Gemini.",
+                            text = "Keys are saved in the app’s local preferences. They are sent to the matching service when you use features that require them.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = TextSecondary,
                         )
